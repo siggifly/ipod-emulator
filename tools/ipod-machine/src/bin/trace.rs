@@ -1262,30 +1262,49 @@ fn main() {
         {
             let socket = args.iter().find_map(|a| a.strip_prefix("--usb-socket="));
             let plain = args.iter().find(|a| *a == "--usb" || a.starts_with("--usb="));
+            // **An option that configures the controller is not a way to create it.** Without
+            // `--usb` or `--usb-socket=` these were read by nothing, and a run that asked for
+            // `--usb-slow=500` alone measured a machine with no USB at all and said nothing.
+            if socket.is_none() && plain.is_none() {
+                if let Some(a) = args.iter().find(|a| a.starts_with("--usb-")) {
+                    eprintln!(
+                        "{a}: configures the USB controller, which only --usb[=N] or \
+                         --usb-socket=PATH creates"
+                    );
+                    std::process::exit(2);
+                }
+            }
             if socket.is_some() || plain.is_some() {
-                let endpoints = args
-                    .iter()
-                    .find_map(|a| a.strip_prefix("--usb=").or_else(|| a.strip_prefix("--usb-endpoints=")))
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(4);
+                // A value that does not parse is refused rather than read as the default: a typo
+                // in `--usb-deaf=` would otherwise be a run with no fault injected.
+                let number = |names: &[&str], default: u32| -> u32 {
+                    let found = args
+                        .iter()
+                        .find_map(|a| names.iter().find_map(|n| a.strip_prefix(n).map(|v| (*n, v))));
+                    match found {
+                        None => default,
+                        Some((n, v)) => v.parse::<u32>().unwrap_or_else(|_| {
+                            eprintln!("{n}{v}: expected a whole number");
+                            std::process::exit(2);
+                        }),
+                    }
+                };
+                let endpoints = number(&["--usb=", "--usb-endpoints="], 4);
                 if ![3, 4, 6].contains(&endpoints) {
                     eprintln!("--usb: endpoints must be 3, 4 or 6, not {endpoints}");
                     std::process::exit(2);
                 }
+                let deaf = number(&["--usb-deaf="], 0);
+                if deaf == 0 && args.iter().any(|a| a.starts_with("--usb-deaf=")) {
+                    eprintln!("--usb-deaf=0: transfers are counted from 1, so 0 would inject nothing");
+                    std::process::exit(2);
+                }
                 let mut u = ipod_machine::hw::usb::Usb::new(ipod_machine::hw::usb::Config {
-                    endpoints,
+                    endpoints: endpoints as u8,
                     full_speed: args.iter().any(|a| a == "--usb-full-speed"),
                     strict_phy: args.iter().any(|a| a == "--usb-strict-phy"),
-                    slow_us: args
-                        .iter()
-                        .find_map(|a| a.strip_prefix("--usb-slow="))
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .unwrap_or(0),
-                    deaf: args
-                        .iter()
-                        .find_map(|a| a.strip_prefix("--usb-deaf="))
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .unwrap_or(0),
+                    slow_us: number(&["--usb-slow="], 0),
+                    deaf,
                 });
                 if let Some(path) = socket {
                     match ipod_machine::hw::usbbus::Link::listen(std::path::Path::new(path)) {

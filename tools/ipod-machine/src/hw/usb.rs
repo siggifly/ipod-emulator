@@ -238,6 +238,10 @@ pub struct Usb {
     pipes: [Pipe; 32],
     /// The time at which a pipe may carry its next packet (`Config::slow_us`).
     ready_at: [u32; 32],
+    /// Endpoint 1 IN primes counted for `--usb-deaf=N`, **across resets on purpose**: the fault
+    /// is injected once per run. Restarting the count at a reset would make the Nth prime after a
+    /// driver's own recovery deaf again, and a driver that recovers by resetting would never be
+    /// seen to recover.
     in_primes: u32,
     deaf: bool,
     cable: bool,
@@ -365,6 +369,10 @@ impl Usb {
         self.nak = 0;
         self.nak_en = 0;
         self.deaf = false;
+        // `--usb-slow`: a pipe's next-packet time belongs to the transfer in flight, and a reset
+        // ends every transfer. Left alone, a primed pipe after the reset waited out a packet
+        // interval that was never started on it.
+        self.ready_at = [0; 32];
         self.ctrl = [0; 16];
         self.ctrl[0] = EP0_RESET;
         self.tog = [[false; 2]; 16];
@@ -381,6 +389,7 @@ impl Usb {
         self.stat = 0;
         self.complete = 0;
         self.deaf = false;
+        self.ready_at = [0; 32];
         self.tog = [[false; 2]; 16];
         self.pipes = [Pipe::default(); 32];
     }
@@ -895,8 +904,14 @@ impl Usb {
     // ---------------------------------------------------------------- the bus
 
     /// A pipe that carried a packet less than `slow_us` ago is not ready for another.
+    ///
+    /// Busy only while its next-packet time is **at most `slow_us` ahead**. The first version asked
+    /// whether `now - ready_at` had wrapped, which also holds for a pipe whose `ready_at` is far in
+    /// the past: a pipe that had not carried a packet for 2^31 us (36 simulated minutes) — or never
+    /// had, with `ready_at` still 0 — read as busy, and NAKed for ever.
     fn pipe_busy(&self, pipe: usize) -> bool {
-        self.cfg.slow_us != 0 && self.now.wrapping_sub(self.ready_at[pipe]) >= 0x8000_0000
+        let ahead = self.ready_at[pipe].wrapping_sub(self.now);
+        self.cfg.slow_us != 0 && ahead != 0 && ahead <= self.cfg.slow_us
     }
 
     fn packet_sent(&mut self, pipe: usize) {
@@ -1442,6 +1457,29 @@ mod tests {
         assert_eq!((r.aux, r.data.len()), (usbbus::ACK, 0));
         assert_eq!(r32(&mut u, ENDPTSTAT), 0);
         assert_eq!(r32(&mut u, USBSTS) & STS_UI, STS_UI);
+    }
+
+    /// **`--usb-slow`'s pacing is per transfer**: a reset forgets it, and a pipe idle for longer
+    /// than half the u32 microsecond range is not busy. Red if `pipe_busy` goes back to testing
+    /// for wrap, or a reset stops clearing `ready_at`.
+    #[test]
+    fn a_slow_pipe_is_busy_only_for_its_interval_and_not_after_a_reset() {
+        let mut u = Usb::new(Config {
+            slow_us: 100,
+            ..Config::default()
+        });
+        u.now = 3_000_000_000; // 50 simulated minutes in, never a packet on pipe 3
+        assert!(!u.pipe_busy(3), "an idle pipe is ready, however late it is");
+        u.packet_sent(3);
+        assert!(u.pipe_busy(3), "busy for its interval");
+        u.now += 100;
+        assert!(!u.pipe_busy(3), "and ready once it has passed");
+        u.packet_sent(3);
+        u.controller_reset("test");
+        assert!(!u.pipe_busy(3), "a controller reset ends the transfer");
+        u.packet_sent(3);
+        u.bus_reset_effects();
+        assert!(!u.pipe_busy(3), "so does a bus reset");
     }
 
     #[test]
