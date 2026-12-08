@@ -557,6 +557,14 @@ pub struct Device {
     /// `false` for everything written before this field, which is the truth about those devices:
     /// there was no route to an existing device through the Composer at all.
     pub composed: bool,
+    /// **The drive carries its own OS, and the device boots it rather than the ROM.** Set for the
+    /// device the window files for `--boot-osos-image=`: its `firmware` names a synthesised iPod so
+    /// the bench has a chassis, a panel and a wheel to draw, and booting that ROM is not what the
+    /// drive was named for. The window starts such a device as its `BootTarget::DriveOs`.
+    ///
+    /// A field and not a reserved name, because a name is the person's to choose and a device
+    /// called whatever the window happens to call its own would otherwise be booted as one.
+    pub drive_os: bool,
 }
 
 impl Device {
@@ -978,6 +986,7 @@ impl Settings {
                         // Written only when true, so anything but the word is `false` — which is
                         // what a hand-edited file that says nothing means as well.
                         "composed" => s.devices[i].composed = v == "true",
+                        "drive_os" => s.devices[i].drive_os = v == "true",
                         _ => {
                             // `unwrap_or_default` reproduces the old start point exactly: the
                             // resolved ROM defaulted to a synthetic A446 seed 0, so a lone
@@ -1665,6 +1674,9 @@ impl Settings {
             if d.composed {
                 out.push_str(&format!("device.{i}.composed = true\n"));
             }
+            if d.drive_os {
+                out.push_str(&format!("device.{i}.drive_os = true\n"));
+            }
         }
         out
     }
@@ -1738,6 +1750,8 @@ impl Settings {
             // Composer — a save from anywhere else would otherwise quietly re-file a composed
             // device as the first run's and hand it back to the fixed plan.
             composed: existing.is_some_and(|d| d.composed),
+            // Where the OS comes from is the device's, not the live fields', for `composed`'s reason.
+            drive_os: existing.is_some_and(|d| d.drive_os),
         }
     }
 
@@ -4868,6 +4882,23 @@ mod device_tests {
             live.devices[0].composed,
             "`remember_as` handed a composed device back to the first run"
         );
+    }
+
+    /// **A device whose drive boots its own OS stays one**, through the file and through
+    /// `run_device`/`remember_as`. Losing it would start the drive under the synthesised ROM the
+    /// device names for the bench to draw, which is not the OS the drive was filed for.
+    #[test]
+    fn a_device_that_boots_its_drives_own_os_survives_a_round_trip() {
+        let mut s = a_device_called("Drive");
+        s.devices[0].drive_os = true;
+        let text = s.render();
+        assert!(text.contains("device.0.drive_os = true"), "{text}");
+        let mut back = Settings::parse(&text);
+        assert!(back.devices[0].drive_os, "it did not come back");
+        assert!(back.run_device("Drive"), "the fixture does not resolve");
+        back.remember_as("Drive");
+        assert!(back.devices[0].drive_os, "`remember_as` dropped it");
+        assert!(!a_device_called("Plain").render().contains("drive_os"));
     }
 
     // ── §12.3 / §20 item 6: what a device boots, and the number measured on it ──────────────────

@@ -355,6 +355,29 @@ fn main() -> Result<(), slint::PlatformError> {
         std::process::exit(code);
     };
 
+    // **`--boot-osos-image=` runs on a library of its own**, one device deep, always — even when
+    // `IPOD_EMULATOR_DATA` is set, because that is how an operator points the window at their real
+    // library, and the drive is filed as a device (see `register_drive_os`) that would still be in
+    // it at the next plain launch. The directory also holds the drive's scratch copy, and goes when
+    // this function returns.
+    //
+    // **First, before anything that can start a thread.** `set_var` is only sound while nothing else
+    // reads the environment, and `control::serve` below spawns the socket's listener.
+    let drive_os_scratch = match &boot_osos {
+        Some(_) => match emu::Scratch::new() {
+            Ok(s) => Some(s),
+            Err(why) => {
+                eprintln!("--boot-osos-image: {why}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    if let Some(dir) = &drive_os_scratch {
+        // SAFETY: single-threaded here; no thread has been started yet.
+        unsafe { std::env::set_var("IPOD_EMULATOR_DATA", dir.path()) };
+    }
+
     // **Before the window, and fatal if it cannot bind.** A drawn window publishes no
     // accessibility elements, so this socket is the only route into this process for anything that
     // is not a person — and a launch that asked for one, got a window, and got no socket would be
@@ -371,18 +394,6 @@ fn main() -> Result<(), slint::PlatformError> {
 
     opaque_window()?;
 
-    // **`--boot-osos-image=` runs on a library of its own**, one device deep, unless the operator
-    // pointed `IPOD_EMULATOR_DATA` somewhere already. The drive is filed as a device so the bench
-    // can draw it (see `register_drive_os`), and a device filed into the operator's real library
-    // would still be there at the next plain launch.
-    let drive_os_data = boot_osos
-        .as_ref()
-        .filter(|_| std::env::var_os("IPOD_EMULATOR_DATA").is_none())
-        .map(|_| std::env::temp_dir().join(format!("ipod-emulator-boot-osos-{}", std::process::id())));
-    if let Some(dir) = &drive_os_data {
-        unsafe { std::env::set_var("IPOD_EMULATOR_DATA", dir) };
-    }
-
     // **Before the first read, and it had zero callers until now** (§20 item 13). `migrate_legacy`
     // declines the moment a settings file exists in the new directory, and `load_and_seed` writes
     // one back whenever seeding changed something — so a carry-forward that runs second never runs
@@ -396,10 +407,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let mut loaded = Settings::load_and_seed();
     // `--boot-osos-image=`: filed before `wire`, which builds the bench from the library once.
     let drive_os_row = match &boot_osos {
-        Some(disk) => match register_drive_os(&mut loaded, disk) {
+        Some(drive) => match register_drive_os(&mut loaded, &drive.disk, drive.writable) {
             Ok(i) => Some(i),
             Err(why) => {
                 eprintln!("--boot-osos-image: {why}");
+                drop(drive_os_scratch);
                 std::process::exit(2);
             }
         },
@@ -423,13 +435,21 @@ fn main() -> Result<(), slint::PlatformError> {
     // `--boot-osos-image=`: the machine starts with the window instead of waiting for a press. A
     // failure is said and fatal for the same reason `--control=`'s is — a launch that named a drive
     // and got an idle bench would look like a flag that did nothing.
-    if let (Some(disk), Some(row)) = (&boot_osos, drive_os_row) {
-        let device = settings.borrow().devices[row].clone();
-        window.set_selected(i32::try_from(row).unwrap_or(0));
-        if let Err(why) = start_drive_os(&_wiring.live, disk, launch, row, device) {
-            eprintln!("--boot-osos-image: {}", why.said);
-            std::process::exit(2);
+    let started = match (&boot_osos, drive_os_row, &drive_os_scratch) {
+        (Some(drive), Some(row), Some(scratch)) => {
+            let device = settings.borrow().devices[row].clone();
+            window.set_selected(i32::try_from(row).unwrap_or(0));
+            let cfg = emu::Config::drive_os(drive.disk.clone(), scratch.path(), drive.writable);
+            start_drive_os(&_wiring.live, cfg, launch, row, device)
         }
+        _ => Ok(()),
+    };
+    if let Err(why) = started {
+        eprintln!("--boot-osos-image: {}", why.said);
+        // `exit` runs no destructors: the machine first, then the directory its drive is in.
+        drop(_wiring);
+        drop(drive_os_scratch);
+        std::process::exit(2);
     }
 
     // ── The fit: what size the iPod is drawn at, and whether it can be drawn at all ──
@@ -4277,9 +4297,8 @@ fn start_title(
     Ok(())
 }
 
-/// The library name of the device `--boot-osos-image=` files. [`start_machine`] reads it to start
-/// that device as [`emu::BootTarget::DriveOs`] again after it has stopped, since a library device's
-/// own start is the Apple boot.
+/// What the device `--boot-osos-image=` files is called. Only a name: what makes [`start_machine`]
+/// start it as [`emu::BootTarget::DriveOs`] again is [`Device::drive_os`], which this filing sets.
 const DRIVE_OS_DEVICE: &str = "Drive OS";
 
 /// File the drive as a device and make it the current one, for `--boot-osos-image=`.
@@ -4290,8 +4309,13 @@ const DRIVE_OS_DEVICE: &str = "Drive OS";
 /// [`emu::BootTarget::DriveOs`], which boots a stub NOR. Returns the device's index.
 ///
 /// The caller points the data directory at a scratch one first, so this entry never reaches the
-/// operator's own library file.
-fn register_drive_os(s: &mut Settings, disk: &std::path::Path) -> Result<usize, String> {
+/// operator's own library file. `writable` is `--boot-osos-writable`, recorded as the device's
+/// `work_on_copy` so that a later start through [`start_machine`] copies or not as the first did.
+fn register_drive_os(
+    s: &mut Settings,
+    disk: &std::path::Path,
+    writable: bool,
+) -> Result<usize, String> {
     use ipod_machine::settings::{Disk, Resource};
     s.devices.retain(|d| d.name != DRIVE_OS_DEVICE);
     s.disks.retain(|d| d.name != DRIVE_OS_DEVICE);
@@ -4316,9 +4340,9 @@ fn register_drive_os(s: &mut Settings, disk: &std::path::Path) -> Result<usize, 
         name: DRIVE_OS_DEVICE.into(),
         firmware: rom,
         disk: Some(DRIVE_OS_DEVICE.into()),
-        // The machine writes to the image it was given; saying so keeps the caption from
-        // promising a copy.
-        work_on_copy: Some(false),
+        // A copy unless the line said otherwise — see `args::DriveOs::writable`.
+        work_on_copy: Some(!writable),
+        drive_os: true,
         ..Device::default()
     });
     if !s.run_device(DRIVE_OS_DEVICE) {
@@ -4338,24 +4362,25 @@ fn register_drive_os(s: &mut Settings, disk: &std::path::Path) -> Result<usize, 
 /// [`args::Machine::apply`], so `--clock=`, `--cold`, `--charger` and the core count reach this
 /// machine as they reach any other.
 ///
+/// `cfg` is [`emu::Config::drive_os`]'s, which decides whether the OS runs on a copy.
+///
 /// A drive that is not a file is refused here, before a thread exists; one that is a file with no
 /// `osos` in it is `emu::build`'s to say, and arrives as `Phase::Stopped` with the reason.
 fn start_drive_os(
     live: &Rc<RefCell<Option<Live>>>,
-    disk: &std::path::Path,
+    mut cfg: emu::Config,
     launch: args::Machine,
     index: usize,
     device: Device,
 ) -> Result<(), rail::Failure> {
     *live.borrow_mut() = None;
-    if !disk.is_file() {
+    if !cfg.disk.is_file() {
         return Err(rail::Failure::saying(
             rail::Class::Missing,
             "starting a drive's OS",
-            format!("{} is not a file", disk.display()),
+            format!("{} is not a file", cfg.disk.display()),
         ));
     }
-    let mut cfg = emu::Config::drive_os(disk.to_path_buf());
     launch.apply(&mut cfg);
 
     let link = emu::Link::new();
@@ -4457,7 +4482,7 @@ fn start_machine(
     // **The device `--boot-osos-image=` filed starts the way it was first started.** Its library
     // row names a synthesised Apple ROM so the bench has an iPod to draw, and the Apple boot of
     // that ROM is not what this drive was asked to be booted with.
-    if d.name == DRIVE_OS_DEVICE && cfg.boot.is_os() {
+    if d.drive_os && cfg.boot.is_os() {
         cfg.boot = emu::BootTarget::DriveOs;
         cfg.snapshot = None;
     }
@@ -11127,8 +11152,9 @@ pub(crate) mod tests {
     /// "There is no iPod yet" over it.
     ///
     /// Red if `register_drive_os` is not called (no device, `ghost` set), if it files the device
-    /// without making it current (`Settings::current`/`disk` stay empty), or if
-    /// `start_machine` stops mapping the device back to `DriveOs`.
+    /// without making it current (`Settings::current`/`disk` stay empty), or if it stops marking
+    /// the device [`Device::drive_os`] — the field `start_machine` reads to start it as `DriveOs`
+    /// again — or stops putting it on a copy by default.
     #[test]
     fn a_boot_osos_image_is_a_device_the_bench_draws() {
         let _held = use_a_scratch_data_dir();
@@ -11137,15 +11163,19 @@ pub(crate) mod tests {
         std::fs::write(&img, b"not really a drive").unwrap();
 
         let mut s = Settings::default();
-        let row = register_drive_os(&mut s, &img).expect("an empty library takes the device");
+        let row =
+            register_drive_os(&mut s, &img, false).expect("an empty library takes the device");
         assert_eq!((row, s.devices.len()), (0, 1));
         assert_eq!(s.current.as_deref(), Some(DRIVE_OS_DEVICE));
         assert_eq!(s.disk.as_deref(), Some(img.as_path()), "the drive the machine will open");
         let d = s.devices[row].clone();
         assert!(s.missing(&d).is_empty(), "the device names a part that is not there");
+        assert!(d.drive_os, "the device boots its drive's own OS, and says so by a field");
+        assert_eq!(d.work_on_copy, Some(true), "on a copy unless --boot-osos-writable");
         // Filing twice is one device.
-        register_drive_os(&mut s, &img).unwrap();
+        register_drive_os(&mut s, &img, true).unwrap();
         assert_eq!(s.devices.len(), 1);
+        assert_eq!(s.devices[0].work_on_copy, Some(false), "--boot-osos-writable");
 
         let settings = Rc::new(RefCell::new(s));
         let w = a_window();
@@ -11194,7 +11224,7 @@ pub(crate) mod tests {
         };
         let _held = use_a_scratch_data_dir();
         let mut s = Settings::default();
-        let row = register_drive_os(&mut s, &img).expect("the drive is filed");
+        let row = register_drive_os(&mut s, &img, false).expect("the drive is filed");
         let d = s.devices[row].clone();
         let w = a_window();
         let wiring = wire(
@@ -11209,7 +11239,9 @@ pub(crate) mod tests {
             geometry::PREF_HEIGHT as f32,
         ));
         w.set_selected(row as i32);
-        start_drive_os(&wiring.live, &img, args::Machine::default(), row, d)
+        let scratch = temp_dir("drive-os-boot");
+        let cfg = emu::Config::drive_os(img.clone(), &scratch, false);
+        start_drive_os(&wiring.live, cfg, args::Machine::default(), row, d)
             .expect("the machine starts");
         let began = std::time::Instant::now();
         let lit = loop {

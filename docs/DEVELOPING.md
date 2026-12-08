@@ -113,14 +113,17 @@ hardware here is `0x0C` — the LBA form, equally legitimate — and `vfs.c` has
 
 `ipod-emulator --boot-osos-image=DISK` opens the window and starts the OS in DISK's firmware
 partition (its `osos` entry) at once: the panel, click wheel, buttons and hold switch are live. The
-drive is filed as a device named "Drive OS" in a scratch data directory (a temp directory, unless
-`IPOD_EMULATOR_DATA` is set), so your own library is not touched. It is `trace --osos-from-disk --boot-osos --cold-boot --bcm --no-bcm-registry`
+drive is filed as a device named "Drive OS" in a scratch data directory of the process's own (always,
+even when `IPOD_EMULATOR_DATA` is set), so your own library is not touched; the directory is deleted
+when the window closes. It is `trace --osos-from-disk --boot-osos --cold-boot --bcm --no-bcm-registry`
 plus the UART line-status read at `0x70006014` held at `0x60`, with a stub NOR
 (`ipod_machine::nor::stub`: an `flsh` directory with a placeholder `vmcs`) in place of an iPod's
 identity ROM. No `sysinfo_t` handoff is written and the co-processor starts as it does out of reset.
 `--clock=`, `--cold`, `--charger` and `--second-core` apply as usual.
 
-The drive is written to as the OS runs and nothing is restored or parked, so keep a pristine copy.
+The OS runs on a scratch copy of DISK in that directory, so what it writes is gone at exit; pass
+`--boot-osos-writable` to run it on DISK itself and keep what it writes. Nothing is restored or
+parked either way.
 The machine has no UART model, so console output is not shown.
 
 With `--headless=N` the same flag runs the drive with no window, and `--control=PATH` accepts `wheel`,

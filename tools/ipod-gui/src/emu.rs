@@ -1034,17 +1034,58 @@ fn placeholder_app() -> EApp {
     }
 }
 
+/// **A directory of this process's own, removed when it drops**: where `--boot-osos-image=` keeps
+/// its library (the window) and its copy of the drive ([`Config::drive_os`]).
+///
+/// Named by process id under the system's temp directory, so two launches never share one. Held by
+/// `main` for the life of the window and by the headless arm for the life of the run; a process
+/// that is killed leaves it behind, which is the temp directory's to clear.
+#[derive(Debug)]
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    pub fn new() -> Result<Scratch, String> {
+        let dir = std::env::temp_dir()
+            .join(format!("ipod-emulator-boot-osos-{}", std::process::id()));
+        // A directory of this name can only be left over from a dead process with our pid.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Scratch(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 impl Config {
     /// The machine for `--boot-osos-image=DISK`: [`BootTarget::DriveOs`] on that drive.
     ///
     /// **Built from nothing but the drive**, so it reads no library and writes no restore point: a
     /// third-party OS has no device in the library to pair a snapshot with, and a snapshot of RAM
     /// against a drive the OS has since written is the stale pair [`Config::frozen`] documents.
-    /// `workdisk` is the image itself, as for any device in direct mode, so what the OS writes
-    /// stays in the file.
-    pub fn drive_os(disk: PathBuf) -> Config {
+    ///
+    /// **On a copy unless `writable`.** The drive is somebody else's image, and the first run of a
+    /// new OS on this machine is when an emulator bug writing to the wrong sector is likeliest; so
+    /// `workdisk` is a clone in `scratch` (a [`Scratch`] the caller holds for the life of the
+    /// process), remade by [`build`] at every start and gone when the process exits. With
+    /// `writable` it is the image itself, as for a library device in direct mode, and what the OS
+    /// writes stays in the file.
+    pub fn drive_os(disk: PathBuf, scratch: &Path, writable: bool) -> Config {
+        let (workdisk, work_on_copy) = if writable {
+            (disk.clone(), false)
+        } else {
+            (scratch.join("drive-os-work.img"), true)
+        };
         Config {
-            workdisk: disk.clone(),
+            workdisk,
+            work_on_copy,
             disk,
             snapshot: None,
             clock: ipod_machine::CLOCK,
@@ -4122,6 +4163,7 @@ mod tests {
     #[test]
     fn a_drive_os_is_entered_like_trace_enters_it_and_unlike_the_ipod_os() {
         let disk = drive_with_osos("build");
+        let scratch = disk.parent().unwrap().join("scratch");
         let os = Config {
             nor: ipod_machine::nor::Source::Synthetic {
                 model: ipod_machine::nor::DEFAULT_MODEL.into(),
@@ -4132,17 +4174,22 @@ mod tests {
             },
             clock: ipod_machine::CLOCK,
             boot: BootTarget::Os,
-            ..Config::drive_os(disk.clone())
+            ..Config::drive_os(disk.clone(), &scratch, true)
         };
         let control = build(&os, true).expect("a synthesised ROM and a drive with an osos");
         assert_eq!(control.mem.peek32(ipod_machine::nor::HANDOFF_TAG_AT), Some(u32::from_le_bytes(*b"IsyS")));
         assert!(control.mem.bcm.as_ref().unwrap().registry);
         assert!(control.mem.read_overrides.iter().all(|&(a, _)| a != UART0_LSR));
 
-        let cfg = Config::drive_os(disk);
+        let before = std::fs::read(&disk).unwrap();
+        let cfg = Config::drive_os(disk.clone(), &scratch, false);
         assert_eq!(cfg.boot, BootTarget::DriveOs);
         assert!(cfg.snapshot.is_none(), "no restore point for an OS that is in no library");
-        assert_eq!(cfg.workdisk, cfg.disk, "the OS writes to the image it was given");
+        assert!(cfg.work_on_copy, "the OS runs on a copy unless --boot-osos-writable");
+        assert!(cfg.workdisk.starts_with(&scratch), "and the copy is in the scratch directory");
+        let writable = Config::drive_os(disk.clone(), &scratch, true);
+        assert_eq!(writable.workdisk, writable.disk, "--boot-osos-writable: the image itself");
+        assert!(!writable.work_on_copy);
         let m = build(&cfg, true).expect("a drive with an osos entry");
         assert_eq!(m.cpu.regs[15], 0x1000_0000, "entered at the osos entry");
         assert_eq!(m.mem.peek32(0x1000_0000), Some(0xeaff_fffe), "the image is in SDRAM");
@@ -4155,6 +4202,9 @@ mod tests {
             Some(u32::from_le_bytes(*b"gaid")),
             "the first flsh record is the decoy diag"
         );
+        assert_eq!(std::fs::read(&cfg.workdisk).unwrap(), before, "the copy is the drive");
+        assert_eq!(std::fs::read(&disk).unwrap(), before, "and the drive itself is untouched");
+        let _ = std::fs::remove_dir_all(disk.parent().unwrap());
     }
 
     /// A drive with no `osos` is `build`'s error, with the drive named, rather than a machine that
@@ -4166,7 +4216,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let disk = dir.join("os.img");
         std::fs::write(&disk, vec![0u8; 63 * 512 + 0x5000]).unwrap();
-        let e = build(&Config::drive_os(disk), true).err().expect("no osos, no machine");
+        let e = build(&Config::drive_os(disk, &dir, true), true).err().expect("no osos, no machine");
         assert!(e.contains("no `!ATA` firmware directory"), "{e}");
     }
 

@@ -68,7 +68,7 @@ pub enum Cli {
         /// **Not a [`Machine`] field, for `control`'s reason and one more.** `Machine` is `Copy`
         /// and says how a *library device* is started; this names a drive that is in no library,
         /// and a path cannot be `Copy`. `None` is the plain launch.
-        boot_osos: Option<PathBuf>,
+        boot_osos: Option<DriveOs>,
     },
     /// Run N instructions with no window and print the fingerprint, then exit.
     ///
@@ -85,7 +85,7 @@ pub enum Cli {
         control: Option<PathBuf>,
         /// `--boot-osos-image=DISK`: run that drive's own OS instead of the device the window last
         /// used. See [`Cli::Window`].
-        boot_osos: Option<PathBuf>,
+        boot_osos: Option<DriveOs>,
     },
     /// Print [`HELP`] and exit 0.
     Help,
@@ -107,6 +107,18 @@ pub enum Cli {
     /// The command line was not one this build can answer. The string is the whole of what to print;
     /// it names the offending word and says what to do instead.
     Refused(String),
+}
+
+/// `--boot-osos-image=DISK`, and whether `--boot-osos-writable` lets the OS write to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveOs {
+    pub disk: PathBuf,
+    /// **Off by default: the OS runs on a scratch copy of the drive**, made at launch in a
+    /// directory of this process's own and deleted when it exits. The drive named on the line is
+    /// somebody else's OS image, built by somebody else's tooling, and a first run of it is exactly
+    /// when an emulator bug writing to the wrong sector costs the most. `--boot-osos-writable` runs
+    /// on the file itself, for the case where what the OS writes is the point.
+    pub writable: bool,
 }
 
 /// **The four flags that configure a machine this window starts**, and nothing else.
@@ -268,6 +280,8 @@ pub const FLAGS: &[&str] = &[
     // **The seventh, and it names a drive rather than a device.** It says which machine the launch
     // starts, so it rides beside [`Machine`] and `--control=` on the same two verbs.
     "--boot-osos-image=",
+    // And whether that drive is written to or a scratch copy of it is. Read only beside it.
+    "--boot-osos-writable",
 ];
 
 /// The flags the window before this one took, and why each is absent.
@@ -374,9 +388,10 @@ And these name a drive and a socket instead of configuring a library device:
                           boot from a drive does: a stub NOR with a `vmcs` image, no
                           handoff block, no co-processor registry, the UART line status held
                           at ready. The panel, wheel, buttons and hold switch are live. The
-                          drive is written to as the OS runs. Legal beside --headless=N
-                          too, which runs it with no window
-  --control=PATH         bind a control socket at PATH, before the window opens and for as
+                          OS runs on a scratch copy of DISK, deleted at exit. Legal beside
+                          --headless=N too, which runs it with no window
+  --boot-osos-writable    run --boot-osos-image= on DISK itself, so what the OS writes stays
+  --control=PATH          bind a control socket at PATH, before the window opens and for as
                           long as the process lives. A drawn window publishes no accessibility
                           elements, so this is the only way anything that is not a person can
                           scroll the wheel, press a button, read a word of memory or take a
@@ -423,6 +438,7 @@ pub fn parse(args: &[String]) -> Cli {
     // The drive `--boot-osos-image=` names. Like the socket it is read by the two verbs that start
     // a machine and by nothing else, which is refused below.
     let mut boot_osos: Option<PathBuf> = None;
+    let mut boot_osos_writable = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -515,6 +531,8 @@ pub fn parse(args: &[String]) -> Cli {
                 );
             }
             boot_osos = Some(PathBuf::from(p));
+        } else if a == "--boot-osos-writable" {
+            boot_osos_writable = true;
         } else if let Some(p) = a.strip_prefix("--flash=") {
             flash = Some(PathBuf::from(p));
         } else if let Some(p) = a.strip_prefix("--disk=") {
@@ -555,6 +573,17 @@ pub fn parse(args: &[String]) -> Cli {
         }
         i += 1;
     }
+
+    // `--boot-osos-writable` says what may happen to the drive `--boot-osos-image=` names; on its
+    // own it would be a flag read by nothing.
+    if boot_osos_writable && boot_osos.is_none() {
+        return Cli::Refused(
+            "--boot-osos-writable lets the OS write to the drive --boot-osos-image= names, and no \
+             drive was named."
+                .into(),
+        );
+    }
+    let boot_osos = boot_osos.map(|disk| DriveOs { disk, writable: boot_osos_writable });
 
     match verb {
         // **First, because the two arms below it would swallow it.** A socket asked for beside a
@@ -707,11 +736,14 @@ pub fn run(cli: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // they are `--check-images`'s operands, and a second way to name a machine's parts is the
         // thing this file exists to stop.
         Cli::Headless { machine, budget, control, boot_osos } => {
+            // The scratch directory a `--boot-osos-image=` run copies its drive into. Held to the
+            // end of this arm, which is the end of the run, and removed when it drops.
+            let mut scratch = None;
             let (name, mut cfg) = match boot_osos {
                 // **A drive named on the line is the machine, and the library is not read.** The
                 // check is here and not in `emu::build` so that a mistyped path is an exit code 2
                 // and a sentence, not a `Stopped` phase on a run nobody is watching.
-                Some(disk) => {
+                Some(DriveOs { disk, writable }) => {
                     if !disk.is_file() {
                         let _ = writeln!(
                             err,
@@ -720,7 +752,15 @@ pub fn run(cli: &Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                         );
                         return 2;
                     }
-                    (disk.display().to_string(), crate::emu::Config::drive_os(disk.clone()))
+                    let dir = match crate::emu::Scratch::new() {
+                        Ok(d) => scratch.insert(d),
+                        Err(why) => {
+                            let _ = writeln!(err, "--boot-osos-image: {why}");
+                            return 2;
+                        }
+                    };
+                    let cfg = crate::emu::Config::drive_os(disk.clone(), dir.path(), *writable);
+                    (disk.display().to_string(), cfg)
                 }
                 None => {
                     let saved = Settings::load();
@@ -1194,7 +1234,7 @@ mod tests {
     /// itself without the field (the second assertion reads `None`).
     #[test]
     fn the_boot_image_flag_rides_on_both_verbs_that_start_a_machine() {
-        let img = Some(PathBuf::from("/d/os.img"));
+        let img = Some(DriveOs { disk: PathBuf::from("/d/os.img"), writable: false });
         assert_eq!(
             parse(&argv("--boot-osos-image=/d/os.img")),
             Cli::Window { launch: Machine::default(), control: None, boot_osos: img.clone() }
@@ -1216,6 +1256,15 @@ mod tests {
                 boot_osos: img,
             }
         );
+        // The drive is a scratch copy unless the line says otherwise, and saying so is read.
+        assert_eq!(
+            parse(&argv("--boot-osos-writable --boot-osos-image=/d/os.img")),
+            Cli::Window {
+                launch: Machine::default(),
+                control: None,
+                boot_osos: Some(DriveOs { disk: PathBuf::from("/d/os.img"), writable: true }),
+            }
+        );
     }
 
     /// **A drive named beside a verb that starts no machine is refused, as is an empty name.**
@@ -1227,6 +1276,9 @@ mod tests {
             "--check-images --boot-osos-image=/d/os.img",
             "--make-app out --boot-osos-image=/d/os.img",
             "--boot-osos-image /d/os.img",
+            // Writable says what happens to a drive, and none is named.
+            "--boot-osos-writable",
+            "--headless=5 --boot-osos-writable",
         ] {
             assert!(
                 matches!(parse(&argv(line)), Cli::Refused(_)),
