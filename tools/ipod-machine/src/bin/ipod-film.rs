@@ -912,7 +912,7 @@ mod tests {
             .filter(|s| {
                 s.event == ipod_machine::WheelEvent::Button(ipod_machine::WHEEL_SELECT, true)
             })
-            .last()
+            .next_back()
             .unwrap()
             .at;
         assert_eq!(serve, (launch + 27_860 + 400) * 1000);

@@ -509,13 +509,8 @@ impl Usb {
                 v
             }
             USBINTR => self.usbintr,
-            FRINDEX => {
-                if self.present {
-                    (usec / 125) & 0x3fff
-                } else {
-                    0
-                }
-            }
+            // Counts microframes only while the port is up; reads 0 otherwise (the `_` arm).
+            FRINDEX if self.present => (usec / 125) & 0x3fff,
             DEVICEADDR => {
                 ((self.addr_staged.unwrap_or(self.addr) as u32) << 25)
                     | if self.addr_staged.is_some() {
@@ -567,16 +562,15 @@ impl Usb {
             }
             USBSTS => self.usbsts &= !(v & STS_W1C),
             USBINTR => self.usbintr = merge(self.usbintr, INTR_MASK),
-            DEVICEADDR => {
-                // Lane 3 carries the whole field, so the address is taken from the lane written.
-                if mask & 0xff00_0000 != 0 {
-                    let a = (v >> 25) as u8 & 0x7f;
-                    if v & (1 << 24) != 0 {
-                        self.addr_staged = Some(a);
-                    } else {
-                        self.addr_staged = None;
-                        self.addr = a;
-                    }
+            // Lane 3 carries the whole field, so the address is taken from the lane written; a
+            // store to the other lanes falls to the `_` arm and changes nothing.
+            DEVICEADDR if mask & 0xff00_0000 != 0 => {
+                let a = (v >> 25) as u8 & 0x7f;
+                if v & (1 << 24) != 0 {
+                    self.addr_staged = Some(a);
+                } else {
+                    self.addr_staged = None;
+                    self.addr = a;
                 }
             }
             ENDPOINTLISTADDR => self.listaddr = merge(self.listaddr, 0xffff_f800),
