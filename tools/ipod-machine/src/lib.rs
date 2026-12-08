@@ -12952,6 +12952,7 @@ mod peek_tests {
             endpoints: 4,
             full_speed: false,
             strict_phy: false,
+            ..u::Config::default()
         })));
         let usb_irq = |m: &Machine| m.mem.int_pending & (1 << u::IRQ) != 0;
         let gpio2 = |m: &Machine| m.mem.int_pending_hi & (1 << u::GPIO2_IRQ_HI) != 0;
