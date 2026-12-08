@@ -472,6 +472,22 @@ gets through the FIQ path — with the audio sink on it reaches the main menu an
 advances — but its PLL settings do not yet decode to a sample rate, so **Apple's own music is not
 in the WAV yet**. Nothing changes unless `--audio-wav` is given. *(Andrew Yong, PR #49.)*
 
+### For people bringing up their own OS: a USB device, a drive that sleeps, a window that boots it
+
+- **A USB device controller**, the ARC core at `0xC5000000` with its queue heads and descriptors in
+  guest RAM, IRQ 20, the cable on GPIO L, and the host end of the bus on a Unix socket:
+  `trace --usb[=N] --usb-socket=PATH`, with `--usb-slow=N` and `--usb-deaf=N` to try a driver
+  against a slow and a silent controller. A run with a host socket is not reproducible instruction
+  for instruction. Off unless asked for. *(Andrew Yong, PRs #52 and #54.)*
+- **The drive can describe itself differently and spin down**: `trace --ata-model=`,
+  `--ata-word=N:V` and `--ata-standby`. *(Andrew Yong, PR #51.)*
+- **`ipod-emulator --boot-osos-image=DISK`** opens the window on the OS in a drive's firmware
+  partition, on a scratch copy unless `--boot-osos-writable`. See `docs/DEVELOPING.md`.
+  *(Andrew Yong, PR #53.)*
+- **GPIO port A's interrupts latch as levels**, as measured on hardware, and bit 6 follows the PMU's
+  interrupt — a wiring this repository has no source for yet (`KNOWN-BUGS.md`).
+  *(Andrew Yong, PR #55.)*
+
 ### Fixed
 
 - **Press Start on an iPod you had just made, and it died before the drive answered.** The
