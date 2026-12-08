@@ -3290,27 +3290,26 @@ impl Memory {
         let mut input = self.peek32(GPIOA_INPUT_VAL).unwrap_or(0);
         if let Some(pmu) = &self.pmu {
             input = if pmu.irq_line() { input & !GPIOA_PMU_IRQ } else { input | GPIOA_PMU_IRQ };
-            self.gpioa_store(GPIOA_INPUT_VAL, input);
+            self.set_word(GPIOA_INPUT_VAL, input);
         }
         let en = self.peek32(GPIOA_INT_EN).unwrap_or(0);
         let lev = self.peek32(GPIOA_INT_LEV).unwrap_or(0);
         let mut stat = self.peek32(GPIOA_INT_STAT).unwrap_or(0) & !cleared;
         stat |= en & !(input ^ lev) & 0xff;
-        self.gpioa_store(GPIOA_INT_STAT, stat);
-        let group = (0..4).any(|p| self.peek32(GPIOA_INT_STAT + 4 * p).unwrap_or(0) & 0xff != 0);
-        if group {
-            self.int_pending_hi |= 1 << GPIO_IRQ_HI;
-        } else {
-            self.int_pending_hi &= !(1 << GPIO_IRQ_HI);
-        }
+        self.set_word(GPIOA_INT_STAT, stat);
+        self.gpio_group_line(GPIOA_INT_STAT, GPIO_IRQ_HI);
     }
 
-    /// Store a port A register word in the backing store, past the device hooks of a guest store.
-    fn gpioa_store(&mut self, addr: u32, val: u32) {
-        for (i, b) in val.to_le_bytes().iter().enumerate() {
-            if let Some((buf, j)) = self.locate_write(addr + i as u32) {
-                buf[j] = *b;
-            }
+    /// Drive the high-bank interrupt `hi_bit` of one GPIO group (four ports, one line) from the
+    /// group's four status words, `first_stat` being its first port's `INT_STAT`. Ports A..D are
+    /// `GPIO0_IRQ`, E..H `GPIO1_IRQ` and I..L `GPIO2_IRQ` in Rockbox's `pp5020.h`: one line per
+    /// group, so it may only drop when no port of the group has a bit latched.
+    fn gpio_group_line(&mut self, first_stat: u32, hi_bit: u32) {
+        let up = (0..4).any(|p| self.peek32(first_stat + 4 * p).unwrap_or(0) & 0xff != 0);
+        if up {
+            self.int_pending_hi |= 1 << hi_bit;
+        } else {
+            self.int_pending_hi &= !(1 << hi_bit);
         }
     }
 
@@ -3421,12 +3420,26 @@ impl Memory {
         self.count(addr, true, val);
         // The USB controller, when modelled, answers its whole window and nothing falls through to
         // the backing store.
+        //
+        // **But the window's one side effect outside itself still happens.** `USBCMD.RST`
+        // (`USB_BASE + 0x140` bit 1) is also what starts the USB clock on the PP5022 path:
+        // RetailOS writes `2` there and then spins on bit 7 of `0x70000028`. Without `--usb` the
+        // block further down raises that bit; this return used to skip it, so `--usb` would have
+        // left that boot waiting for ever. The register's own self-clearing is the model's
+        // (`Usb::write8` never keeps `CMD_RST`), so only the clock-ready bit is reproduced here.
         if self.usb.is_some() && addr.wrapping_sub(hw::usb::BASE) < hw::usb::WINDOW {
+            if self.write_log.is_some() {
+                let idx = self.locate_idx(addr);
+                self.note_write(addr, val as u32, idx);
+            }
             let mut u = self.usb.take().unwrap();
             let usec = self.usec;
             u.write8(addr.wrapping_sub(hw::usb::BASE) & 0x1ff, val, usec, self);
             self.usb = Some(u);
             self.usb_sync_irq();
+            if addr == USB_RESET_REG && val & 0x02 != 0 {
+                self.usb_clock_ready();
+            }
             return;
         }
         // The interrupt controller's set/clear ports, applied AT THE STORE — see [`int_ctl_port`]
@@ -3705,8 +3718,8 @@ impl Memory {
         // carries it without knowing this device exists.
         // Captured BEFORE the filter below eats the bit, because the reset is also what starts the
         // clock: the firmware writes 2, waits for the bit to clear, then waits for clock-ready.
-        let usb_reset = addr == 0xc500_0140 && val & 0x02 != 0;
-        let val = if addr == 0xc500_0140 {
+        let usb_reset = addr == USB_RESET_REG && val & 0x02 != 0;
+        let val = if addr == USB_RESET_REG {
             val & !0x02
         } else {
             val
@@ -10456,6 +10469,9 @@ pub const GPIOA_INT_STAT: u32 = 0x6000_d040;
 pub const GPIOA_INT_EN: u32 = 0x6000_d050;
 pub const GPIOA_INT_LEV: u32 = 0x6000_d060;
 pub const GPIOA_INT_CLR: u32 = 0x6000_d070;
+/// `USB_BASE + 0x140`: `USBCMD` of the device controller. Bit 1 is its self-clearing reset, and on
+/// the PP5022 path writing it is also what starts the USB clock.
+const USB_RESET_REG: u32 = 0xc500_0140;
 pub const GPIO_IRQ_HI: u32 = 0;
 
 /// `GPIOA_INPUT_VAL`, and the hold switch's bit in it: active low, so **clear means engaged**.
@@ -10500,15 +10516,25 @@ impl hw::usb::Dma for Memory {
 }
 
 impl Memory {
-    fn word_at(&mut self, addr: u32) -> u32 {
+    fn word_at(&self, addr: u32) -> u32 {
         self.peek32(addr).unwrap_or(0)
     }
 
+    /// Store a word in the backing store, past the device hooks a guest store would run: for a
+    /// model updating the registers it owns (GPIO status and input words).
     fn set_word(&mut self, addr: u32, v: u32) {
         for (i, b) in v.to_le_bytes().iter().enumerate() {
             if let Some((buf, j)) = self.locate_write(addr + i as u32) {
                 buf[j] = *b;
             }
+        }
+    }
+
+    /// The PP5022 path's half of starting the USB clock: bit 7 of `0x70000028`, which RetailOS
+    /// polls after writing `USBCMD.RST`. See the `--usb` branch of `write8_dev`.
+    fn usb_clock_ready(&mut self) {
+        if let Some((buf, i)) = self.locate_write(0x7000_0000 + Xmb::USB_STATUS) {
+            buf[i] |= Xmb::USB_CLOCK_READY;
         }
     }
 
@@ -10554,11 +10580,8 @@ impl Memory {
         let mut stat = self.word_at(u::GPIOL_INT_STAT) & !cleared;
         stat |= en & !(input ^ lev) & u::GPIOL_VBUS;
         self.set_word(u::GPIOL_INT_STAT, stat);
-        if stat != 0 {
-            self.int_pending_hi |= 1 << u::GPIO2_IRQ_HI;
-        } else {
-            self.int_pending_hi &= !(1 << u::GPIO2_IRQ_HI);
-        }
+        // Ports I..L are one line: L going quiet must not drop a latched I, J or K.
+        self.gpio_group_line(u::GPIOL_INT_STAT - 12, u::GPIO2_IRQ_HI);
     }
 
     /// One service tick of the USB model: the host's frames, the bus reset timer, the cable.
@@ -12901,15 +12924,84 @@ mod peek_tests {
 
         // A pin on port B has latched too (nothing in the model drives B..D yet, so it is put there
         // the way a model of one would).
-        m.mem.gpioa_store(GPIOB_INT_STAT, 0x01);
+        m.mem.set_word(GPIOB_INT_STAT, 0x01);
         m.mem.write32(GPIOA_INT_EN, 0);
         m.mem.write32(GPIOA_INT_CLR, GPIOA_HOLD);
         assert_eq!(m.mem.read32(GPIOA_INT_STAT), 0, "port A is quiet");
         assert!(line(&m), "and port B still holds the line");
 
-        m.mem.gpioa_store(GPIOB_INT_STAT, 0);
+        m.mem.set_word(GPIOB_INT_STAT, 0);
         m.mem.write32(GPIOA_INT_CLR, 0);
         assert!(!line(&m), "with all four quiet the line drops");
+    }
+
+    /// **`--usb` at the bus, not just inside `Usb`**: the whole window reaches the model (word
+    /// reads included, which the fast path would otherwise answer from backing store), the
+    /// `USBCMD.RST` store still starts the PP5022 clock, the controller drives IRQ 20, and GPIO L
+    /// bit 4 latches the cable as a level on the shared I..L line.
+    ///
+    /// Red if the `--usb` branch of `write8_dev` stops raising the clock-ready bit (RetailOS would
+    /// spin on `0x70000028` for ever), if the window leaves `plain_word`'s exclusions, or if
+    /// `gpiol_sync` drops the group line on port L alone.
+    #[test]
+    fn the_usb_controller_is_wired_into_the_bus() {
+        use hw::usb as u;
+        let mut m = Machine::new(&EApp::none(), 0x1100_0000, 0x0100_0000);
+        map_hardware(&mut m, false);
+        m.mem.usb = Some(Box::new(u::Usb::new(u::Config {
+            endpoints: 4,
+            full_speed: false,
+            strict_phy: false,
+        })));
+        let usb_irq = |m: &Machine| m.mem.int_pending & (1 << u::IRQ) != 0;
+        let gpio2 = |m: &Machine| m.mem.int_pending_hi & (1 << u::GPIO2_IRQ_HI) != 0;
+
+        // The reset starts the clock even before the controller is clocked — as without `--usb`.
+        let ready = 0x7000_0000 + Xmb::USB_STATUS;
+        assert_eq!(m.mem.peek32(ready).unwrap_or(0) & 0x80, 0);
+        m.mem.write32(USB_RESET_REG, 0x02);
+        assert_ne!(m.mem.peek32(ready).unwrap() & 0x80, 0, "USBCMD.RST raised clock-ready");
+
+        // Clock it, and the window is the model's: USBCMD's reset value, at the register and at
+        // an alias 0x200 up, by word reads.
+        m.mem.write32(u::DEV_EN, 1 << 22);
+        m.mem.write32(u::DEV_INIT2, 1 << 31);
+        assert_eq!(m.mem.read32(USB_RESET_REG), 0x0008_0000, "USBCMD from the model");
+        assert_eq!(m.mem.read32(USB_RESET_REG + 0x200), 0x0008_0000, "and through the alias");
+        m.mem.write32(USB_RESET_REG, 0x02);
+        assert_eq!(m.mem.read32(USB_RESET_REG) & 0x02, 0, "the reset bit clears itself");
+
+        // Device mode, running, port-change interrupt enabled; GPIO L armed for the cable high.
+        m.mem.write32(u::BASE + 0x1a8, 2); // USBMODE: device
+        m.mem.write32(u::BASE + 0x148, 1 << 2); // USBINTR: PCI
+        m.mem.write32(USB_RESET_REG, 1); // USBCMD: RS
+        m.mem.write32(u::GPIOL_INT_LEV, u::GPIOL_VBUS);
+        m.mem.write32(u::GPIOL_INT_EN, u::GPIOL_VBUS);
+        assert!(!usb_irq(&m) && !gpio2(&m), "nothing plugged in yet");
+
+        m.mem.usb.as_mut().unwrap().set_cable(true);
+        m.mem.service_usb();
+        assert!(usb_irq(&m), "a port change raises IRQ 20");
+        assert_ne!(m.mem.read32(u::GPIOL_INPUT_VAL) & u::GPIOL_VBUS, 0, "GPIO L bit 4 is the cable");
+        assert_ne!(m.mem.read32(u::GPIOL_INT_STAT) & u::GPIOL_VBUS, 0);
+        assert!(gpio2(&m), "and the I..L line is up");
+
+        // USBSTS.PCI is write-one-to-clear, and with it the line goes.
+        m.mem.write32(u::BASE + 0x144, 1 << 2);
+        assert!(!usb_irq(&m), "IRQ 20 follows USBSTS & USBINTR");
+
+        // A level: cleared while the cable is still in and the enable still set, it latches again.
+        m.mem.write32(u::GPIOL_INT_CLR, u::GPIOL_VBUS);
+        assert_ne!(m.mem.read32(u::GPIOL_INT_STAT) & u::GPIOL_VBUS, 0, "re-latched");
+        // With a pin on port K latched, port L going quiet leaves the shared line up.
+        m.mem.set_word(u::GPIOL_INT_STAT - 4, 0x01);
+        m.mem.write32(u::GPIOL_INT_EN, 0);
+        m.mem.write32(u::GPIOL_INT_CLR, u::GPIOL_VBUS);
+        assert_eq!(m.mem.read32(u::GPIOL_INT_STAT) & u::GPIOL_VBUS, 0, "port L is quiet");
+        assert!(gpio2(&m), "port K still holds GPIO2");
+        m.mem.set_word(u::GPIOL_INT_STAT - 4, 0);
+        m.mem.write32(u::GPIOL_INT_CLR, 0);
+        assert!(!gpio2(&m), "all four quiet, the line drops");
     }
 
     #[test]

@@ -1744,7 +1744,8 @@ fn main() {
                 println!("  {l}");
             }
             if args.iter().any(|a| a == "--usb-log") {
-                for l in &u.log {
+                println!("  usb log: {}", u.log.census());
+                for l in u.log.iter() {
                     println!("  usb log: {l}");
                 }
             }

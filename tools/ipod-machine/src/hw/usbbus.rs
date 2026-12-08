@@ -112,8 +112,21 @@ pub struct Link {
 
 impl Link {
     /// Bind `path` (replacing a stale socket file) and start accepting.
+    ///
+    /// Only a **socket** is replaced. Anything else at the path is refused: `--usb-socket=` with a
+    /// mistyped path must not delete somebody's file.
     pub fn listen(path: &Path) -> io::Result<Link> {
-        let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a socket", path.display()),
+                ))
+            }
+            Err(_) => {}
+        }
         let listener = UnixListener::bind(path)?;
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::new()),

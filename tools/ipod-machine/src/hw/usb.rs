@@ -8,13 +8,23 @@
 //! The host end of the bus is a socket (`usbbus`). Frames are taken at the interrupt service tick,
 //! one transaction each, and answered at once. Where the register map left a behaviour open the
 //! generic core's documented one is used.
+//!
+//! **A run with a host socket attached is not reproducible.** A frame is read on the socket's own
+//! thread and taken at the first service tick after it lands, so the instruction a host request is
+//! first seen at depends on host wall-clock scheduling, not on the machine's simulated time. Two
+//! runs of the same image and the same host script can diverge from the first frame on, and the
+//! instruction counts and fingerprints of such a run are not comparable with anything. Without a
+//! socket the model takes no input from outside and is as deterministic as the rest of the machine.
 
 use crate::hw::usbbus::{self, Event, Frame, Link};
+use crate::Capped;
 
 pub const BASE: u32 = 0xc500_0000;
 pub const WINDOW: u32 = 0x1_0000;
 /// CPU IRQ number of the controller (`USB_MASK` in `pp5020.h`).
 pub const IRQ: u32 = 20;
+/// Rows `Usb::log` keeps. The count goes on past it; see [`Capped`].
+pub const LOG_CAP: usize = 400;
 
 /// SoC glue words the driver touches, as full-word addresses.
 pub const DEV_RS: u32 = 0x6000_6004;
@@ -224,8 +234,9 @@ pub struct Usb {
     now: u32,
     last_frame: u32,
     quit: bool,
-    /// What happened and when, capped; printed by `trace --usb-log`.
-    pub log: Vec<String>,
+    /// What happened and when: the first [`LOG_CAP`] events kept, every one counted. Printed by
+    /// `trace --usb-log` under its census, which says when the rows are a sample.
+    pub log: Capped<String>,
     pub stats: Stats,
 }
 
@@ -273,7 +284,7 @@ impl Usb {
             now: 0,
             last_frame: 0,
             quit: false,
-            log: Vec::new(),
+            log: Capped::new(LOG_CAP),
             stats: Stats::default(),
         };
         u.controller_reset("power-on");
@@ -316,9 +327,6 @@ impl Usb {
     }
 
     fn note(&mut self, what: String) {
-        if self.log.len() >= 400 {
-            self.log.remove(0);
-        }
         let t = self.now;
         self.log.push(format!("{t:>10} us  {what}"));
     }
