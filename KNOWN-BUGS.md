@@ -15,6 +15,31 @@ belongs here.
 ---
 
 
+## GPIO A bit 6 follows the PMU's interrupt, and nothing here says the board wires it there
+
+Since GitHub PR #55 the machine drives `GPIOA_INPUT_VAL` bit 6 (`GPIOA_PMU_IRQ`, `0x40`) from the
+PCF50605's interrupt output whenever a PMU is modelled: low while INT1..INT3 hold an event INT1M..INT3M
+leave unmasked, high once the three registers are read. **The wiring is unsourced.** It comes from the
+PR author's own driver on two iPod Video units; nothing in `research/`, `HARDWARE.md` or the Rockbox
+sources this repository has read names that pin, and it has not been measured here. If the board puts
+the PMU's interrupt somewhere else, bit 6 is a pin that moves on its own for a firmware that reads it.
+
+Nothing in the model raises a PMU event by itself (`Memory::pmu_raise` is for tests and instruments),
+and INT1..INT3 power on clear, so in an ordinary run the pin sits high and the risk is limited to a
+firmware that reads bit 6 expecting something else there.
+
+**What would settle it:** a schematic or a Rockbox/iPodLinux source that names the PCF50605's `INT`
+pin's GPIO on the 5G/5.5G, or a measurement on hardware with the PMU forced to raise an event.
+
+A second, smaller defect from the same PR's own notes: a level that is cleared under a live enable
+latches again at once (that part is now modelled), but interrupt lines are only looked at every 64
+instructions, so the interrupted code still gets up to 63 instructions between two entries where the
+part gives it none. A handler that clears in the wrong order therefore makes a slow interrupt storm
+here, not the hang a real unit shows.
+
+---
+
+
 ## ✅ ~~An interrupt enable written just after a disable was cancelled by it~~ — FIXED 2026-09-06
 
 `CPU_INT_EN` and `CPU_INT_DIS` are two write-one-to-set / write-one-to-clear ports onto one state

@@ -1335,7 +1335,7 @@ fn main() {
                     }
                 }
             }
-            m.mem.pmu = Some(pmu);
+            m.mem.attach_pmu(pmu);
             println!("  pcf50605 modelled at i2c 0x08");
         }
         // --rdval=ADDR=VALUE : make a word always read as VALUE, whatever is written to it.

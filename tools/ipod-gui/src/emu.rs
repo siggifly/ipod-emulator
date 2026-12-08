@@ -1632,7 +1632,7 @@ pub fn build(cfg: &Config, first: bool) -> Result<Machine, String> {
     m.mem.ata = Some((0xc300_0000, d));
 
     m.mem.i2c_base = Some(0x7000_c000);
-    m.mem.pmu = Some(Pcf50605::new());
+    m.mem.attach_pmu(Pcf50605::new());
 
     m.mem.trace_pc = cfg.trace_pc;
     m.mem.trace_calls_from = cfg.trace_calls_from;
@@ -3602,7 +3602,7 @@ impl Probing {
                 );
                 if cfg.ablate_pmu {
                     let reads = m.mem.pmu.as_ref().map(|p| p.reads).unwrap_or(0);
-                    m.mem.pmu = Some(Pcf50605::new());
+                    m.mem.attach_pmu(Pcf50605::new());
                     println!(
                         "probe [{}]: --ablate=pmu — the PCF50605 has been replaced with a \
                          factory-fresh one at {now}, discarding the state {reads} reads' worth of \

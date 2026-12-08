@@ -3248,15 +3248,25 @@ impl Memory {
     /// moved or the firmware stored to `INT_EN`, `INT_LEV` or `INT_CLR` (`cleared` is the bits
     /// written to `INT_CLR`).
     ///
-    /// The status is a latch fed by a level, as [`gpiol_sync`](Self::gpiol_sync) already has it for
-    /// port L: a pin that is enabled and sits at its `INT_LEV` level sets its bit, and sets it
-    /// again at once when the bit is cleared while both still hold. `INT_EN` gates what goes into
-    /// the latch and not what comes out of it — a bit that is already latched keeps the line up
-    /// after its enable is cleared. Measured on a 5.5G with the PMU's interrupt output held low on
-    /// bit 6: a handler that clears the status and then the enable never gets out of the
-    /// interrupt, and one that clears the enable and then the status does.
+    /// The status is a latch fed by a level, as port L's is: a pin that is enabled and sits at its
+    /// `INT_LEV` level sets its bit, and sets it again at once when the bit is cleared while both
+    /// still hold. `INT_EN` gates what goes into the latch and not what comes out of it — a bit
+    /// that is already latched keeps the line up after its enable is cleared.
     ///
-    /// Bit 6 follows the PMU when one is modelled: low while it has an unmasked event latched.
+    /// **Where that comes from** (GitHub PR #55, two iPod Video units, not re-measured here): a
+    /// driver that served the PMU's pin as a low-level interrupt and cleared the status and then
+    /// the enable never left the interrupt, and the opposite order ran. The latch itself was then
+    /// measured on **bit 5** (the hold switch) with interrupts masked: no status at the active
+    /// level while the enable is clear, status when it is set, status again at once when cleared
+    /// with it set, kept when the enable is then cleared — with the port line — and gone after a
+    /// clear with the enable clear.
+    ///
+    /// Bit 6 follows the PMU when one is modelled: low while it has an unmasked event latched. That
+    /// wiring is **unsourced** — see [`GPIOA_PMU_IRQ`].
+    ///
+    /// **The line is the four ports' and not port A's.** Ports A..D share one interrupt, so it
+    /// drops only when none of the four status words holds a bit; dropping it on port A's alone
+    /// would silence a pin on B..D that latched while a port A handler ran.
     fn gpioa_sync(&mut self, cleared: u32) {
         let mut input = self.peek32(GPIOA_INPUT_VAL).unwrap_or(0);
         if let Some(pmu) = &self.pmu {
@@ -3268,7 +3278,8 @@ impl Memory {
         let mut stat = self.peek32(GPIOA_INT_STAT).unwrap_or(0) & !cleared;
         stat |= en & !(input ^ lev) & 0xff;
         self.gpioa_store(GPIOA_INT_STAT, stat);
-        if stat != 0 {
+        let group = (0..4).any(|p| self.peek32(GPIOA_INT_STAT + 4 * p).unwrap_or(0) & 0xff != 0);
+        if group {
             self.int_pending_hi |= 1 << GPIO_IRQ_HI;
         } else {
             self.int_pending_hi &= !(1 << GPIO_IRQ_HI);
@@ -3282,6 +3293,16 @@ impl Memory {
                 buf[j] = *b;
             }
         }
+    }
+
+    /// Put a PMU on the bus and drive its interrupt pin at once.
+    ///
+    /// `map_hardware` seeds `GPIOA_INPUT_VAL` with bit 6 clear, which with a PMU attached reads as
+    /// the pin asserted — an event that never happened — until something first syncs the port.
+    /// Attaching through here makes the pin idle high from the first instruction.
+    pub fn attach_pmu(&mut self, pmu: Pcf50605) {
+        self.pmu = Some(pmu);
+        self.gpioa_sync(0);
     }
 
     /// Latch event bits into the PMU's INT1..INT3 (`reg` 2..=4) and move its interrupt pin.
@@ -10405,6 +10426,11 @@ pub const GPIO_IRQ_HI: u32 = 0;
 pub const GPIOA_INPUT_VAL: u32 = 0x6000_d030;
 pub const GPIOA_HOLD: u32 = 0x20;
 /// The PMU's interrupt output on the same port: active low, released by reading INT1..INT3.
+///
+/// **Unsourced.** The bit comes from GitHub PR #55, whose author's driver serves the PCF50605's
+/// interrupt on it on two iPod Video units. Nothing in `research/`, `HARDWARE.md` or the Rockbox
+/// sources this repository has read names the pin, and it has not been measured here; see
+/// `KNOWN-BUGS.md`.
 pub const GPIOA_PMU_IRQ: u32 = 0x40;
 
 impl Memory {
@@ -12700,6 +12726,47 @@ mod peek_tests {
         m.mem.write32(GPIOA_INT_CLR, GPIOA_HOLD);
         assert_eq!(m.mem.read32(GPIOA_INT_STAT), 0);
         assert!(!line(&m));
+    }
+
+    /// **The PMU's pin idles high from the moment the PMU is attached**, not from the first port
+    /// sync: `map_hardware` seeds bit 6 clear, which under a PMU reads as an event. Red if
+    /// `attach_pmu` stops syncing the port.
+    #[test]
+    fn an_attached_pmu_pin_idles_high_before_anything_syncs_the_port() {
+        let mut m = Machine::new(&EApp::none(), 0x1100_0000, 0x0100_0000);
+        map_hardware(&mut m, false);
+        assert_eq!(m.mem.read32(GPIOA_INPUT_VAL) & GPIOA_PMU_IRQ, 0, "the seed has bit 6 clear");
+        m.mem.attach_pmu(Pcf50605::new());
+        assert_ne!(m.mem.read32(GPIOA_INPUT_VAL) & GPIOA_PMU_IRQ, 0, "no event, so the pin is high");
+        assert_ne!(m.mem.read32(GPIOA_INPUT_VAL) & GPIOA_HOLD, 0, "and the rest of the seed stands");
+    }
+
+    /// **Ports A..D are one interrupt line, and port A going quiet does not drop it for the other
+    /// three.** Red if `gpioa_sync` decides the line from port A's status alone.
+    #[test]
+    fn port_a_going_quiet_leaves_the_shared_line_to_ports_b_to_d() {
+        const GPIOB_INT_STAT: u32 = GPIOA_INT_STAT + 4;
+        let mut m = Machine::new(&EApp::none(), 0x1100_0000, 0x0100_0000);
+        map_hardware(&mut m, false);
+        let line = |m: &Machine| m.mem.int_pending_hi & (1 << GPIO_IRQ_HI) != 0;
+
+        let v = m.mem.read32(GPIOA_INPUT_VAL);
+        m.mem.write32(GPIOA_INT_LEV, !v & GPIOA_HOLD);
+        m.mem.write32(GPIOA_INT_EN, GPIOA_HOLD);
+        m.mem.set_gpioa_input(v ^ GPIOA_HOLD);
+        assert!(line(&m), "the hold switch latched");
+
+        // A pin on port B has latched too (nothing in the model drives B..D yet, so it is put there
+        // the way a model of one would).
+        m.mem.gpioa_store(GPIOB_INT_STAT, 0x01);
+        m.mem.write32(GPIOA_INT_EN, 0);
+        m.mem.write32(GPIOA_INT_CLR, GPIOA_HOLD);
+        assert_eq!(m.mem.read32(GPIOA_INT_STAT), 0, "port A is quiet");
+        assert!(line(&m), "and port B still holds the line");
+
+        m.mem.gpioa_store(GPIOB_INT_STAT, 0);
+        m.mem.write32(GPIOA_INT_CLR, 0);
+        assert!(!line(&m), "with all four quiet the line drops");
     }
 
     #[test]
