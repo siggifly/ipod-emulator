@@ -69,12 +69,12 @@ issue, with its own scope, and usually a better one than widening the first.
 
 | | |
 |---|---|
-| default branch | **`dev`** — this is what pull requests target |
+| default branch | **`main`** — this is what pull requests target; releases are tags (`vX.Y.Z`) |
 | also present | `master` |
 | **not** present | there is **no `main` branch**, despite what `NEXT.md` R11 says |
 
-**Work on a fork. Open a pull request from your fork's branch to `dev`.** Do not push a branch to
-the shared repository, and do not push to `dev` or `master` at all. `NEXT.md` R11 says direct commits
+**Work on a fork. Open a pull request from your fork's branch to `main`.** Do not push a branch to
+the shared repository, and do not push to `main` at all. `NEXT.md` R11 says direct commits
 to `main` are refused by a hook; that sentence names a branch that does not exist and a hook that is
 not installed in a fresh clone (`.git/hooks/` holds only the `.sample` files, and `core.hooksPath` is
 unset). Treat the rule as real and the mechanism as absent — nothing will stop you, so do not.
@@ -89,7 +89,7 @@ This is the most surprising fact about this repository and it costs people real 
   no `.github/workflows/`, removed 2026-09-29 because nothing ran them: GitHub never did, and Forgejo
   ignores that folder while `.forgejo/workflows/` exists.
 - The gates that actually run live in `.forgejo/workflows/ci.yml` and run on a **different forge**.
-  They fire on pushes and pull requests to `dev` and `master` there. A pull request opened on GitHub
+  They fire on pushes and pull requests to `main` there. A pull request opened on GitHub
   does not reach them.
 - PR #3 merged with **no checks reported**. That is not an oversight in that PR; it is the state of
   every pull request here.
