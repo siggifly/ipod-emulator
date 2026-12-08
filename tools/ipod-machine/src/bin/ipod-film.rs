@@ -909,10 +909,9 @@ mod tests {
         assert!(steps.iter().all(|s| s.in_usec));
         let serve = steps
             .iter()
-            .filter(|s| {
+            .rfind(|s| {
                 s.event == ipod_machine::WheelEvent::Button(ipod_machine::WHEEL_SELECT, true)
             })
-            .next_back()
             .unwrap()
             .at;
         assert_eq!(serve, (launch + 27_860 + 400) * 1000);
