@@ -1213,17 +1213,30 @@ fn main() {
                         .iter()
                         .find_map(|a| a.strip_prefix("--ata-model="))
                         .map(|v| v.to_string());
+                    // A malformed or out-of-range word is an error, not a warning: IDENTIFY has
+                    // 256 words of 16 bits, and a run that quietly dropped word 300 or truncated
+                    // 0x1_0000 to 0 would be measuring a drive nobody asked for.
                     for a in args.iter().filter_map(|a| a.strip_prefix("--ata-word=")) {
-                        let parsed = a.split_once(':').and_then(|(n, v)| {
-                            let num = |t: &str| match t.strip_prefix("0x") {
-                                Some(h) => u32::from_str_radix(h, 16).ok(),
-                                None => t.parse::<u32>().ok(),
-                            };
-                            Some((num(n)? as usize, num(v)? as u16))
-                        });
+                        let num = |t: &str| match t.strip_prefix("0x") {
+                            Some(h) => u32::from_str_radix(h, 16).ok(),
+                            None => t.parse::<u32>().ok(),
+                        };
+                        let parsed = a.split_once(':').and_then(|(n, v)| Some((num(n)?, num(v)?)));
                         match parsed {
-                            Some(w) => d.id_words.push(w),
-                            None => println!("  --ata-word={a}: expected N:V, ignored"),
+                            Some((n, v)) if n < 256 && v <= 0xffff => {
+                                d.id_words.push((n as usize, v as u16))
+                            }
+                            Some((n, v)) => {
+                                eprintln!(
+                                    "--ata-word={a}: word {n} value {v:#x} is out of range \
+                                     (IDENTIFY has words 0..=255 of 16 bits)"
+                                );
+                                std::process::exit(2);
+                            }
+                            None => {
+                                eprintln!("--ata-word={a}: expected N:V (decimal or 0x hex)");
+                                std::process::exit(2);
+                            }
                         }
                     }
                     d.standby_model = args.iter().any(|a| a == "--ata-standby");

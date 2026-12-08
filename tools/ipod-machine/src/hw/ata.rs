@@ -125,9 +125,17 @@ pub struct Ata {
     pub id_model: Option<String>,
     /// `--ata-word=N:V`: replaces word N of the IDENTIFY response, applied after the model.
     pub id_words: Vec<(usize, u16)>,
-    /// `--ata-standby`: STANDBY IMMEDIATE is accepted and CHECK POWER MODE reports standby (0x00)
-    /// until the next command that touches the medium. Without it the drive aborts the command.
+    /// `--ata-standby`: STANDBY IMMEDIATE (`0xe0`), STANDBY (`0xe2`) and SLEEP (`0xe6`) put the
+    /// drive in standby, and CHECK POWER MODE reports `0x00` until a command that touches the
+    /// medium ([`Ata::wakes_drive`]) arrives. Without it `0xe0` aborts and `0xe2`/`0xe6` complete
+    /// without changing anything, which is what this drive did before the option existed.
+    ///
+    /// SLEEP is modelled as standby. A real drive in SLEEP answers nothing until a reset; this one
+    /// keeps answering, so a driver that issues SLEEP and then polls is told "standby" rather than
+    /// being left hanging. That is a simplification, not a measurement.
     pub standby_model: bool,
+    /// Spun down. Part of the snapshot: a restored machine must answer CHECK POWER MODE the way the
+    /// saved one would have.
     in_standby: bool,
     /// `(source LBA, destination, bytes)` per completed transfer. The LBA is in the log because
     /// destination alone cannot show whether the driver is walking the image contiguously.
@@ -174,6 +182,9 @@ impl Ata {
         ];
         v.extend(self.buf.iter().map(|b| *b as u32));
         v.extend(self.cfg.iter().map(|b| *b as u32));
+        // Appended after the fixed layout, so a snapshot written before it existed still loads
+        // (as "not in standby", which is all such a drive could have been).
+        v.push(self.in_standby as u32);
         v
     }
 
@@ -202,6 +213,7 @@ impl Ata {
         for (i, x) in v[14 + bl..14 + bl + 0x100].iter().enumerate() {
             self.cfg[i] = *x as u8;
         }
+        self.in_standby = v.get(14 + bl + 0x100).is_some_and(|x| *x != 0);
         true
     }
 
@@ -487,6 +499,27 @@ impl Ata {
         }
     }
 
+    /// Whether `cmd` spins a drive in standby back up: the commands that touch the medium — reads,
+    /// writes, verify, seek, recalibrate — and IDLE / IDLE IMMEDIATE, which leave standby by
+    /// definition. Everything else (IDENTIFY, SET FEATURES, INITIALIZE DEVICE PARAMETERS, CHECK
+    /// POWER MODE, FLUSH CACHE, NOP, the standby commands themselves, and anything aborted as
+    /// unknown) is answered from the electronics and leaves the platters where they are.
+    ///
+    /// An allow-list of wakers rather than a deny-list of sleepers: the first version cleared
+    /// standby on every command outside a short list, so SET FEATURES and `0x91` — both issued
+    /// routinely after a spin-down — woke a drive that a real one would have left asleep.
+    pub(crate) fn wakes_drive(cmd: u8) -> bool {
+        matches!(
+            cmd,
+            0x10..=0x1f // RECALIBRATE (the whole obsolete 1xh family)
+                | 0x20 | 0x21 | 0x24 | 0x25 | 0x29 | 0xc4 | 0xc8 | 0xc9 // reads
+                | 0x30 | 0x31 | 0x34 | 0x35 | 0x39 | 0xc5 | 0xca | 0xcb // writes
+                | 0x40 | 0x41 | 0x42 // READ VERIFY
+                | 0x70 // SEEK
+                | 0xe1 | 0xe3 // IDLE IMMEDIATE / IDLE
+        )
+    }
+
     fn command(&mut self, cmd: u8) {
         {
             self.commands
@@ -502,12 +535,13 @@ impl Ata {
         }
         *self.cmd_census.entry(cmd).or_default() += 1;
         self.error = 0;
-        if !matches!(cmd, 0xe0 | 0xe5 | 0xe7 | 0xea | 0xec) {
+        if Ata::wakes_drive(cmd) {
             self.in_standby = false;
         }
         match cmd {
-            0xe0 if self.standby_model => {
-                // STANDBY IMMEDIATE
+            // STANDBY IMMEDIATE / STANDBY / SLEEP, with `--ata-standby`. Without it `0xe0` falls
+            // through to the abort below and the other two to the power-management arm.
+            0xe0 | 0xe2 | 0xe6 if self.standby_model => {
                 self.in_standby = true;
                 self.status = ATA_DRDY | ATA_DSC;
                 self.irq_pending = true;
@@ -617,13 +651,15 @@ impl Ata {
             // `DriveStatusError`, which is a worse report than the one the drive should have given.
             // **The power-management family, which a real drive answers and we were aborting.**
             //
-            // `0xe0` STANDBY IMMEDIATE was already handled; its siblings were not, so a driver that
-            // spins the disk down or asks what mode it is in got ABRT — and Linux, which issues
-            // `0xe3` IDLE once its root filesystem is up, reported `DriveStatusError` for a command
-            // every ATA drive since ATA-1 has accepted.
+            // A driver that spins the disk down or asks what mode it is in got ABRT — and Linux,
+            // which issues `0xe3` IDLE once its root filesystem is up, reported `DriveStatusError`
+            // for a command every ATA drive since ATA-1 has accepted.
+            //
+            // `0xe0` STANDBY IMMEDIATE is NOT in this arm: it aborts unless `--ata-standby` is
+            // given, and with it `0xe0`, `0xe2` and `0xe6` are taken by the standby arm above.
             //
             // `0xe5` CHECK POWER MODE answers in the sector-count register: `0xff` is "active or
-            // idle", which is what a drive with no spin-down modelled is.
+            // idle", `0x00` is standby — which only `--ata-standby` can reach.
             0xe1 | 0xe2 | 0xe3 | 0xe6 => {
                 self.status = ATA_DRDY | ATA_DSC;
                 self.irq_pending = true;

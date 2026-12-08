@@ -2188,6 +2188,110 @@ fn initialize_device_parameters_moves_the_current_geometry() {
     );
 }
 
+/// **`--ata-standby`: what spins the drive down, what spins it up, and what leaves it alone.**
+///
+/// The first version cleared standby on every command outside {E0, E5, E7, EA, EC}, so STANDBY
+/// (`0xe2`) and SLEEP (`0xe6`) never entered it and SET FEATURES / `0x91` — answered from the
+/// electronics on a real drive — woke it. It also left standby out of the snapshot.
+///
+/// **How to make it go red:** go back to the deny-list in `Ata::command`, or drop the trailing
+/// word from `Ata::save`.
+#[test]
+fn ata_standby_is_entered_by_the_standby_family_and_left_only_by_the_medium() {
+    use arm7tdmi::Bus;
+    let dir = std::env::temp_dir().join("ipod-emu-ata-standby");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let img = dir.join("disk.img");
+    std::fs::write(&img, vec![0u8; 512 * 64]).expect("write image");
+
+    let app = EApp::parse(synth_eapp()).expect("parse");
+    let mut m = Machine::new(&app, RAM_BASE, RAM_SIZE);
+    ipod_machine::map_hardware(&mut m, false);
+    let mut drive = ipod_machine::Ata::open(&img, false).expect("open image");
+    drive.standby_model = true;
+    drive.id_model = Some("FLASH ADAPTER".into());
+    drive.id_words.push((83, 0x1234));
+    m.mem.ata = Some((0xc300_0000, drive));
+
+    const CMD: u32 = 0xc300_01fc;
+    const NSECT: u32 = 0xc300_01e8;
+    let mode = |m: &mut Machine| -> u8 {
+        m.mem.write8(CMD, 0xe5); // CHECK POWER MODE
+        m.mem.read8(NSECT)
+    };
+
+    assert_eq!(mode(&mut m), 0xff, "a fresh drive is active");
+    for sleeper in [0xe0u8, 0xe2, 0xe6] {
+        m.mem.write8(CMD, 0x20); // READ SECTOR: the medium, so active again
+        assert_eq!(mode(&mut m), 0xff, "a read wakes the drive");
+        m.mem.write8(CMD, sleeper);
+        assert_eq!(mode(&mut m), 0x00, "{sleeper:#04x} enters standby");
+    }
+
+    // Answered from the electronics: none of these may wake it.
+    m.mem.write8(0xc300_01e4, 0x03); // features: set transfer mode
+    m.mem.write8(NSECT, 0x42); // UDMA 2
+    m.mem.write8(CMD, 0xef);
+    m.mem.write8(NSECT, 63);
+    m.mem.write8(CMD, 0x91);
+    m.mem.write8(CMD, 0xec);
+    m.mem.write8(CMD, 0xe7);
+    m.mem.write8(CMD, 0x00);
+    assert_eq!(
+        mode(&mut m),
+        0x00,
+        "SET FEATURES, 0x91, IDENTIFY, FLUSH and NOP leave it asleep"
+    );
+
+    // The snapshot carries it.
+    let saved = m.mem.ata.as_ref().unwrap().1.save();
+    let mut restored = ipod_machine::Ata::open(&img, false).expect("reopen image");
+    assert!(restored.load(&saved), "the drive's own snapshot loads");
+    restored.standby_model = true;
+    restored.id_model = Some("FLASH ADAPTER".into());
+    restored.id_words.push((83, 0x1234));
+    m.mem.ata = Some((0xc300_0000, restored));
+    assert_eq!(mode(&mut m), 0x00, "a restored drive is still in standby");
+    let mut legacy = saved.clone();
+    legacy.pop();
+    assert!(
+        m.mem.ata.as_mut().unwrap().1.load(&legacy),
+        "a snapshot from before the standby word still loads"
+    );
+    assert_eq!(mode(&mut m), 0xff, "and comes back active");
+
+    // IDLE wakes it too.
+    m.mem.write8(CMD, 0xe0);
+    m.mem.write8(CMD, 0xe3);
+    assert_eq!(mode(&mut m), 0xff, "IDLE leaves standby");
+
+    // The identity overrides land where IDENTIFY puts them.
+    m.mem.write8(CMD, 0xec);
+    let words: Vec<u16> = (0..256).map(|_| m.mem.read32(0xc300_01e0) as u16).collect();
+    let model: String = words[27..47]
+        .iter()
+        .flat_map(|w| [(w >> 8) as u8 as char, *w as u8 as char])
+        .collect();
+    assert_eq!(
+        model.trim_end(),
+        "FLASH ADAPTER",
+        "--ata-model fills words 27..46"
+    );
+    assert_eq!(words[83], 0x1234, "--ata-word replaces its word");
+
+    // And without the option nothing changes: 0xe0 aborts, 0xe2 completes but does not sleep.
+    let plain = ipod_machine::Ata::open(&img, false).expect("reopen image");
+    m.mem.ata = Some((0xc300_0000, plain));
+    m.mem.write8(CMD, 0xe0);
+    assert_ne!(
+        m.mem.read8(CMD) & 0x01,
+        0,
+        "STANDBY IMMEDIATE aborts without --ata-standby"
+    );
+    m.mem.write8(CMD, 0xe2);
+    assert_eq!(mode(&mut m), 0xff, "and STANDBY does not spin it down");
+}
+
 /// **A time-anchored rotate is spaced by the machine's clock, not by the compile-time one.**
 ///
 /// `--wheel-click-instr`'s own documentation promises "20000, which at `--clock=5` is 4 ms per
