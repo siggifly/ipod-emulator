@@ -1018,6 +1018,8 @@ mod tests {
                 // — as a missing arm, and the two failures read identically from here.
                 "--headless=" => "--headless=200000000".to_string(),
                 "--clock=" => "--clock=5".to_string(),
+                // Says what happens to the drive `--boot-osos-image=` names, so it is asked with one.
+                "--boot-osos-writable" => "--boot-osos-writable --boot-osos-image=a.img".to_string(),
                 f if f.ends_with('=') => format!("{f}x"),
                 f => f.to_string(),
             };
